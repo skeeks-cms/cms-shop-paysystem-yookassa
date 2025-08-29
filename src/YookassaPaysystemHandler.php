@@ -235,21 +235,22 @@ class YookassaPaysystemHandler extends PaysystemHandler
                             $item['amount']['value'] = $item['amount']['value'] - $discountValue;
                             $discountValue = 0;
                         } else {
-                            $item['amount']['value'] = 0;
-                            $discountValue = $discountValue - $item['amount']['value'];
+                            $discountValue = $discountValue - $item['amount']['value'] +1;
+                            $item['amount']['value'] = 1;
                         }
                     }
 
                     $receipt['items'][$key] = $item;
                 }
-
-                //$receipt['items'][] = $itemData;
             }
         }
 
 
         $client = new Client();
         $client->setAuth($yooKassa->shop_id, $yooKassa->secret_key);
+
+        /*print_r($money->amount);
+        print_r($receipt);die;*/
         $payment = $client->createPayment([
             'receipt'      => $receipt,
             'amount'       => [
