@@ -9,11 +9,9 @@
 namespace skeeks\cms\shop\yookassa\controllers;
 
 use skeeks\cms\shop\models\ShopBill;
-use skeeks\cms\shop\models\ShopPayment;
-use yii\base\Exception;
+use skeeks\cms\shop\yookassa\YookassaPaysystemHandler;
 use yii\helpers\ArrayHelper;
 use yii\web\Controller;
-use YooKassa\Client;
 
 /**
  * @author Semenov Alexander <semenov@skeeks.com>
@@ -44,106 +42,65 @@ class YookassaController extends Controller
      */
     public function actionPaymentListener()
     {
-        \Yii::info(__METHOD__, self::class);
-        $data = json_decode(file_get_contents('php://input'), true);
-        \Yii::info(print_r($data, true), self::class);
+        $data = json_decode(\Yii::$app->request->rawBody, true);
+        $data = is_array($data) ? $data : [];
+        $event = (string)ArrayHelper::getValue($data, 'event');
+        $paymentId = ArrayHelper::getValue($data, 'object.id');
 
-        $paymentId = ArrayHelper::getValue($data, "object.id");
-        $status = ArrayHelper::getValue($data, "object.status");
-
-        /**
-         * todo:учесть мультисайтовость
-         * @var ShopBill $shopBill
-         */
-        $shopBill = ShopBill::find()->andWhere(['external_id' => $paymentId])->one();
-        \Yii::info("Оплата: " . $paymentId, self::class);
-
-        if (!$shopBill) {
-            \Yii::error("Не найден счет на сайте " . $paymentId, self::class);
-            throw new Exception("Не найден счет на сайте " . $paymentId);
+        if (!is_string($paymentId) || $paymentId === '' || ($event !== '' && strpos($event, 'payment.') !== 0)) {
+            // Возвраты и прочие события сайт не обрабатывает.
+            return "Ok";
         }
+        \Yii::info('Уведомление '.$event.', платёж '.$paymentId, self::class);
 
-        \Yii::info("Оплата: ".print_r($shopBill->id, true), self::class);
-
-        /*
-         * @var $yooKassa \skeeks\cms\shop\paySystems\YandexKassaPaySystem
-         */
-        $yooKassa = $shopBill->shopPaySystem->handler;
-
-        if ($shopBill->paid_at) {
-            \Yii::info("Платеж: ".$shopBill->id." уже оплаечен", self::class);
+        $shopBill = $this->findBill($paymentId, ArrayHelper::getValue($data, 'object.metadata'));
+        if (!$shopBill) {
+            // Счёт-ссылка из кабинета ЮKassa, касса или другой сайт того же магазина: ошибка заставила бы ЮKassa
+            // сутки повторять уведомление.
+            \Yii::info('Платёж '.$paymentId.' создан не этим сайтом', self::class);
             return "Ok";
         }
 
-        \Yii::info("Запрос информации о платеже: ".print_r([
-            'shop_id'    => $yooKassa->shop_id,
-            'secret_key' => $yooKassa->secret_key,
-        ], true), self::class);
-
-
-        $client = new Client();
-        $client->setAuth($yooKassa->shop_id, $yooKassa->secret_key);
-        $payment = $client->getPaymentInfo($paymentId);
-
-        \Yii::info("Информация о платеже в yandex kassa: " . print_r($payment, true), self::class);
-
-        if ($payment->status == "waiting_for_capture") {
-
-            $money = $shopBill->money->convertToCurrency("RUB");
-
-            $idempotenceKey = uniqid('', true);
-            $response = $client->capturePayment(
-                [
-                    'amount' => [
-                        'value'    => $money->amount,
-                        'currency' => 'RUB',
-                    ],
-                ],
-                $paymentId,
-                $idempotenceKey
-            );
-
-            \Yii::info("Подтверждение оплаты: " . print_r($response, true), self::class);
+        /** @var YookassaPaysystemHandler $yooKassa */
+        $yooKassa = $shopBill->shopPaySystem->handler;
+        if ($shopBill->paid_at && $shopBill->external_id === $paymentId) {
+            return "Ok";
         }
 
-        if ($payment->status == "succeeded") {
+        // Телу уведомления не доверяем: состояние, сумма и метка счёта — только из API.
+        $payment = $yooKassa->getClient()->getPaymentInfo($paymentId);
+        if ($shopBill->external_id !== $paymentId && !$this->isMarked($shopBill, $payment->getMetadata() ? $payment->getMetadata()->toArray() : null)) {
+            \Yii::error('Метка счёта №'.$shopBill->id.' не совпадает с платежом '.$paymentId, self::class);
+            return "Ok";
+        }
+        $yooKassa->settle($shopBill, $payment);
 
-            $transaction = \Yii::$app->db->beginTransaction();
+        return "Ok";
+    }
 
-            try {
-                $shopPayment = new ShopPayment();
-                $shopPayment->amount = $shopBill->amount;
-                $shopPayment->currency_code = $shopBill->currency_code;
-                $shopPayment->shop_pay_system_id = $shopBill->shop_pay_system_id;
-                $shopPayment->cms_user_id = $shopBill->cms_user_id;
-                $shopPayment->shop_order_id = $shopBill->shop_order_id;
-                $shopPayment->external_id = $shopBill->external_id;
-                $shopPayment->external_data = $shopBill->external_data;
-                $shopPayment->external_name = $shopBill->external_name;
-                $shopPayment->comment = $shopBill->description;
-
-                if (!$shopPayment->save()) {
-                    throw new Exception("Не сохранился платеж: " . print_r($shopPayment->errors, true));
-                }
-
-                $shopBill->shop_payment_id = $shopPayment->id;
-                $shopBill->paid_at = time();
-
-                if (!$shopBill->save()) {
-                    throw new Exception("Не сохранился счет: " . print_r($shopBill->errors, true));
-                }
-
-                $shopBill->shopOrder->paid_at = time();
-                $shopBill->shopOrder->save();
-
-                $transaction->commit();
-            } catch (\Exception $e) {
-                $transaction->rollBack();
-                \Yii::error($e->getMessage(), self::class);
-                throw $e;
+    /**
+     * Счёт платежа: по номеру последнего платежа, иначе по метке (покупатель оплатил предыдущий платёж этого счёта).
+     *
+     * @return ShopBill|null
+     */
+    protected function findBill($paymentId, $metadata)
+    {
+        $shopBill = ShopBill::find()->andWhere(['external_id' => $paymentId])->one();
+        if (!$shopBill && is_array($metadata) && isset($metadata['shop_bill_id']) && is_scalar($metadata['shop_bill_id'])) {
+            $shopBill = ShopBill::findOne((int)$metadata['shop_bill_id']);
+            if ($shopBill && !$this->isMarked($shopBill, $metadata)) {
+                $shopBill = null;
             }
         }
 
-        return "Ok";
+        return $shopBill && $shopBill->shopPaySystem && $shopBill->shopPaySystem->handler instanceof YookassaPaysystemHandler ? $shopBill : null;
+    }
+
+    protected function isMarked(ShopBill $shopBill, $metadata)
+    {
+        return is_array($metadata) && (string)$shopBill->code !== ''
+            && isset($metadata['shop_bill_id'], $metadata['shop_bill_code'])
+            && (int)$metadata['shop_bill_id'] === (int)$shopBill->id
+            && is_string($metadata['shop_bill_code']) && hash_equals((string)$shopBill->code, $metadata['shop_bill_code']);
     }
 }
